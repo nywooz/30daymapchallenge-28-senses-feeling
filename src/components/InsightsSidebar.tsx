@@ -21,6 +21,7 @@ import {
 } from '@/src/lib/wellbeingData';
 import type {
   GeographicScope,
+  MapThemeMode,
   MetricKey,
   RegionWellbeingRecord,
   TimePeriodKey,
@@ -30,6 +31,7 @@ interface InsightsSidebarProps {
   metric: MetricKey;
   period: TimePeriodKey;
   scope: GeographicScope;
+  mapTheme: MapThemeMode;
   selectedRegionId: string | null;
   compareRegionId: string | null;
   onSelectRegion: (id: string, flyTo?: boolean) => void;
@@ -106,25 +108,169 @@ function AnimatedNumber({
   );
 }
 
+const CHART_SAMPLES = 25;
+
+function sampleSeriesAt(pts: { value: number }[], u: number): number {
+  if (pts.length === 0) return 0;
+  if (pts.length === 1) return pts[0].value;
+  const pos = Math.max(0, Math.min(1, u)) * (pts.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(pts.length - 1, Math.ceil(pos));
+  return pts[lo].value + (pts[hi].value - pts[lo].value) * (pos - lo);
+}
+
+function sampleNumericArrayAt(arr: number[], u: number): number {
+  if (arr.length === 0) return 0;
+  if (arr.length === 1) return arr[0];
+  const pos = Math.max(0, Math.min(1, u)) * (arr.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(arr.length - 1, Math.ceil(pos));
+  return arr[lo] + (arr[hi] - arr[lo]) * (pos - lo);
+}
+
+interface ChartFrameState {
+  minVal: number;
+  maxVal: number;
+  samples: number[];
+  compareSamples: number[] | null;
+  dots: number[];
+  activeU: number;
+  activeVal: number;
+}
+
 function TrajectoryChart({
   primary,
   compare,
   activePeriod,
+  isDark,
 }: {
   primary: RegionWellbeingRecord;
   compare: RegionWellbeingRecord | null;
   activePeriod: TimePeriodKey;
+  isDark: boolean;
 }) {
   const width = 360;
-  const height = 108;
+  const height = 114;
   const padX = 28;
-  const padY = 14;
+  const padY = 17;
+  const bottomY = height - padY;
 
-  const allPoints = [
-    ...primary.trajectory.map((p) => p.value),
-    ...(compare ? compare.trajectory.map((p) => p.value) : []),
-  ];
-  if (allPoints.length < 2) {
+  const targetData = useMemo(() => {
+    const pts = primary.trajectory;
+    const cmpPts = compare?.trajectory ?? null;
+    const allValues = [
+      ...pts.map((p) => p.value),
+      ...(cmpPts ? cmpPts.map((p) => p.value) : []),
+    ];
+    const rawMin = allValues.length ? Math.min(...allValues) : 6.5;
+    const rawMax = allValues.length ? Math.max(...allValues) : 7.8;
+    const padDomain = Math.max(0.25, (rawMax - rawMin) * 0.25);
+    const minVal = Math.floor((rawMin - padDomain) * 10) / 10;
+    const maxVal = Math.ceil((rawMax + padDomain) * 10) / 10;
+
+    const samples = Array.from({ length: CHART_SAMPLES }, (_, i) =>
+      sampleSeriesAt(pts, i / (CHART_SAMPLES - 1))
+    );
+    const compareSamples =
+      cmpPts && cmpPts.length >= 2
+        ? Array.from({ length: CHART_SAMPLES }, (_, i) =>
+            sampleSeriesAt(cmpPts, i / (CHART_SAMPLES - 1))
+          )
+        : null;
+
+    const targetYear =
+      activePeriod === 'latest'
+        ? pts[pts.length - 1]?.period
+        : activePeriod;
+    const foundIdx = pts.findIndex((p) => p.period === targetYear);
+    const activeIdx = foundIdx >= 0 ? foundIdx : Math.max(0, pts.length - 1);
+    const activeU = activeIdx / Math.max(1, pts.length - 1);
+    const activeVal = pts[activeIdx]?.value ?? 0;
+
+    return {
+      minVal,
+      maxVal,
+      samples,
+      compareSamples,
+      dots: pts.map((p) => p.value),
+      activeU,
+      activeVal,
+    };
+  }, [primary, compare, activePeriod]);
+
+  const [frame, setFrame] = useState<ChartFrameState>(targetData);
+  const liveRef = useRef<ChartFrameState>(targetData);
+
+  useEffect(() => {
+    const from = liveRef.current;
+    const to = targetData;
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) {
+      liveRef.current = to;
+      setFrame(to);
+      return;
+    }
+
+    // Start each dot on the previous curve at that exact X position so dots ride the morphing line seamlessly
+    const startDots = to.dots.map((_, idx) =>
+      sampleNumericArrayAt(
+        from.samples,
+        idx / Math.max(1, to.dots.length - 1)
+      )
+    );
+    const startCompare =
+      to.compareSamples && from.compareSamples
+        ? from.compareSamples
+        : to.compareSamples
+        ? from.samples
+        : null;
+
+    const duration = 620;
+    const startTime = performance.now();
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const elapsed = now - startTime;
+      const t = Math.min(1, elapsed / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const lerp = (a: number, b: number) => a + (b - a) * eased;
+
+      const next: ChartFrameState = {
+        minVal: lerp(from.minVal, to.minVal),
+        maxVal: lerp(from.maxVal, to.maxVal),
+        samples: to.samples.map((endV, i) =>
+          lerp(from.samples[i] ?? endV, endV)
+        ),
+        compareSamples:
+          to.compareSamples && startCompare
+            ? to.compareSamples.map((endV, i) =>
+                lerp(startCompare[i] ?? endV, endV)
+              )
+            : null,
+        dots: to.dots.map((endV, i) => lerp(startDots[i] ?? endV, endV)),
+        activeU: lerp(from.activeU, to.activeU),
+        activeVal: lerp(from.activeVal, to.activeVal),
+      };
+
+      liveRef.current = next;
+      setFrame(next);
+
+      if (t < 1) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        liveRef.current = to;
+        setFrame(to);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [targetData]);
+
+  if (primary.trajectory.length < 2) {
     return (
       <div className="h-24 flex items-center justify-center text-xs text-slate-400">
         Insufficient longitudinal points for trajectory plot.
@@ -132,37 +278,51 @@ function TrajectoryChart({
     );
   }
 
-  const minVal = Math.min(6.2, Math.floor(Math.min(...allPoints) * 5) / 5);
-  const maxVal = Math.max(7.9, Math.ceil(Math.max(...allPoints) * 5) / 5);
+  const span = Math.max(0.25, frame.maxVal - frame.minVal);
+  const uToX = (u: number) => padX + u * (width - padX * 2);
+  const valToY = (v: number) =>
+    padY + (1 - (v - frame.minVal) / span) * (height - padY * 2);
 
-  const toCoords = (pts: { period: string; value: number }[]) =>
-    pts.map((pt, i) => {
-      const x =
-        padX + (i / Math.max(1, pts.length - 1)) * (width - padX * 2);
-      const y =
-        padY +
-        (1 - (pt.value - minVal) / Math.max(0.5, maxVal - minVal)) *
-          (height - padY * 2);
-      return { x, y, ...pt };
-    });
+  const primaryCoords = frame.samples.map((v, i) => ({
+    x: uToX(i / (CHART_SAMPLES - 1)),
+    y: valToY(v),
+  }));
+  const compareCoords = frame.compareSamples
+    ? frame.compareSamples.map((v, i) => ({
+        x: uToX(i / (CHART_SAMPLES - 1)),
+        y: valToY(v),
+      }))
+    : [];
 
-  const primaryCoords = toCoords(primary.trajectory);
-  const compareCoords = compare ? toCoords(compare.trajectory) : [];
-
-  const toPath = (coords: { x: number; y: number }[]) =>
+  const toLinePath = (coords: { x: number; y: number }[]) =>
     coords
       .map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
       .join(' ');
 
-  const targetYear =
-    activePeriod === 'latest'
-      ? primary.trajectory[primary.trajectory.length - 1]?.period
-      : activePeriod;
-  const activePoint =
-    primaryCoords.find((c) => c.period === targetYear) ??
-    primaryCoords[primaryCoords.length - 1];
+  const toAreaPath = (coords: { x: number; y: number }[]) => {
+    if (coords.length < 2) return '';
+    const line = toLinePath(coords);
+    const last = coords[coords.length - 1];
+    const first = coords[0];
+    return `${line} L ${last.x.toFixed(1)} ${bottomY.toFixed(1)} L ${first.x.toFixed(1)} ${bottomY.toFixed(1)} Z`;
+  };
 
-  const chartKey = `traj-${primary.id}-${compare?.id ?? 'none'}`;
+  const dotCoords = primary.trajectory.map((pt, i) => {
+    const u = i / Math.max(1, primary.trajectory.length - 1);
+    const val =
+      frame.dots.length === primary.trajectory.length
+        ? frame.dots[i]
+        : sampleNumericArrayAt(frame.samples, u);
+    return {
+      x: uToX(u),
+      y: valToY(val),
+      period: pt.period,
+    };
+  });
+
+  const activeX = uToX(frame.activeU);
+  const activeY = valToY(frame.activeVal);
+  const accentStroke = isDark ? '#38bdf8' : '#0f4c81';
 
   return (
     <div className="w-full">
@@ -172,12 +332,20 @@ function TrajectoryChart({
         role="img"
         aria-label={`Life satisfaction trajectory for ${primary.name}`}
       >
+        <defs>
+          <linearGradient id="trajectoryAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={accentStroke} stopOpacity={isDark ? 0.28 : 0.2} />
+            <stop offset="100%" stopColor={accentStroke} stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+
         {/* Horizontal reference lines */}
-        {[minVal, (minVal + maxVal) / 2, maxVal].map((v, idx) => {
-          const y =
-            padY +
-            (1 - (v - minVal) / Math.max(0.5, maxVal - minVal)) *
-              (height - padY * 2);
+        {[
+          frame.minVal,
+          (frame.minVal + frame.maxVal) / 2,
+          frame.maxVal,
+        ].map((v, idx) => {
+          const y = valToY(v);
           return (
             <g key={idx}>
               <line
@@ -201,75 +369,88 @@ function TrajectoryChart({
           );
         })}
 
-        <g key={chartKey}>
-          {/* Compare Line */}
-          {compareCoords.length > 1 && (
-            <motion.path
-              d={toPath(compareCoords)}
-              fill="none"
-              stroke="#d97706"
-              strokeWidth="1.75"
-              strokeDasharray="4 3"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-            />
-          )}
+        {/* Active wave gliding vertical indicator */}
+        <line
+          x1={activeX}
+          x2={activeX}
+          y1={padY - 4}
+          y2={bottomY + 2}
+          stroke={accentStroke}
+          strokeOpacity="0.24"
+          strokeWidth="1.5"
+        />
 
-          {/* Primary Line */}
-          <motion.path
-            d={toPath(primaryCoords)}
+        {/* Smoothly Morphing Area Fill */}
+        <path
+          d={toAreaPath(primaryCoords)}
+          fill="url(#trajectoryAreaGrad)"
+        />
+
+        {/* Smoothly Morphing Compare Line */}
+        {compareCoords.length > 1 && (
+          <path
+            d={toLinePath(compareCoords)}
             fill="none"
-            stroke="currentColor"
-            className="text-[#0f4c81] dark:text-sky-400"
-            strokeWidth="2.2"
-            initial={{ pathLength: 0, opacity: 0.3 }}
-            animate={{ pathLength: 1, opacity: 1 }}
-            transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-          />
-
-          {/* Primary Data Points */}
-          {primaryCoords.map((c, idx) => (
-            <g key={c.period}>
-              <motion.circle
-                cx={c.x}
-                cy={c.y}
-                r="2.8"
-                className="fill-[#0f4c81] dark:fill-sky-400"
-                initial={{ scale: 0, opacity: 0 }}
-                animate={{ scale: 1, opacity: 1 }}
-                transition={{
-                  delay: 0.08 + idx * 0.04,
-                  duration: 0.25,
-                  ease: [0.16, 1, 0.3, 1],
-                }}
-              />
-              <text
-                x={c.x}
-                y={height - 1}
-                textAnchor="middle"
-                className="fill-slate-400 dark:fill-slate-500 text-[9px]"
-                style={{ fontFamily: 'var(--font-mono)' }}
-              >
-                {c.period.slice(-2)}
-              </text>
-            </g>
-          ))}
-        </g>
-
-        {/* Active timeline point highlight */}
-        {activePoint && (
-          <motion.circle
-            initial={false}
-            animate={{ cx: activePoint.x, cy: activePoint.y }}
-            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-            r="6"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            className="text-[#0f4c81] dark:text-sky-400"
+            stroke="#d97706"
+            strokeWidth="1.8"
+            strokeDasharray="4 3"
           />
         )}
+
+        {/* Smoothly Morphing Primary Line */}
+        <path
+          d={toLinePath(primaryCoords)}
+          fill="none"
+          stroke={accentStroke}
+          strokeWidth="2.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+
+        {/* Exact Trajectory Data Points & Year Labels */}
+        {dotCoords.map((c) => (
+          <g key={c.period}>
+            <circle
+              cx={c.x}
+              cy={c.y}
+              r="3"
+              fill={accentStroke}
+              stroke={isDark ? '#0d1320' : '#ffffff'}
+              strokeWidth="1.3"
+            />
+            <text
+              x={c.x}
+              y={height - 1}
+              textAnchor="middle"
+              className="fill-slate-400 dark:fill-slate-500 text-[9px]"
+              style={{ fontFamily: 'var(--font-mono)' }}
+            >
+              {c.period.slice(-2)}
+            </text>
+          </g>
+        ))}
+
+        {/* Gliding active point halo + live numeric score */}
+        <g>
+          <circle
+            cx={activeX}
+            cy={activeY}
+            r="6.5"
+            fill="none"
+            stroke={accentStroke}
+            strokeWidth="1.6"
+          />
+          <text
+            x={Math.min(width - 20, Math.max(padX + 12, activeX))}
+            y={Math.max(10, activeY - 9)}
+            textAnchor="middle"
+            fill={isDark ? '#7dd3fc' : '#0f4c81'}
+            className="text-[10px] font-semibold"
+            style={{ fontFamily: 'var(--font-mono)' }}
+          >
+            {frame.activeVal.toFixed(2)}
+          </text>
+        </g>
       </svg>
     </div>
   );
@@ -301,9 +482,9 @@ function MetricBar({
       <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
         <motion.div
           className={`h-full rounded-full ${accentClass}`}
-          initial={false}
+          initial={{ width: '0%' }}
           animate={{ width: `${pct}%` }}
-          transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: 0.62, ease: [0.16, 1, 0.3, 1] }}
         />
       </div>
     </div>
@@ -314,6 +495,7 @@ export function InsightsSidebar({
   metric,
   period,
   scope,
+  mapTheme,
   selectedRegionId,
   compareRegionId,
   onSelectRegion,
@@ -565,6 +747,7 @@ export function InsightsSidebar({
                 primary={selectedRegion}
                 compare={compareRegion}
                 activePeriod={period}
+                isDark={mapTheme === 'dark'}
               />
               {compareRegion && (
                 <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
@@ -582,7 +765,7 @@ export function InsightsSidebar({
             <AnimatePresence mode="wait">
               {compareRegion ? (
                 <motion.div
-                  key={`cmp-table-${selectedRegion.id}-${compareRegion.id}`}
+                  key="cmp-table"
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}
@@ -651,7 +834,7 @@ export function InsightsSidebar({
                 </motion.div>
               ) : selectedRegion.onsPillars ? (
                 <motion.div
-                  key={`ons-${selectedRegion.id}`}
+                  key="ons-profile"
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}
@@ -689,7 +872,7 @@ export function InsightsSidebar({
                 </motion.div>
               ) : (
                 <motion.div
-                  key={`eu-${selectedRegion.id}`}
+                  key="eu-profile"
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}

@@ -222,6 +222,7 @@ export default function App() {
           metric={metric}
           period={period}
           scope={scope}
+          mapTheme={mapTheme}
           selectedRegionId={selectedRegionId}
           compareRegionId={compareRegionId}
           onSelectRegion={handleSelectRegion}
