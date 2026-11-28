@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Well-Being Atlas",
+  "description": "Interactive Mapbox choropleth visualizing ONS (UK) and Eurostat (EU27) personal well-being data for Day 28 ('Senses: Feeling') of the 30-Day Map Challenge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
